@@ -13,10 +13,13 @@ Without ``primary_host_id`` it is a plain subscriber (not a primary host).
 
 In both modes, rows and rebirth requests follow Eclipse Tahu's host decisions (``sparkplug/sequencer.py``):
 ``sequence_handling`` (``strict``: messages in ``seq`` order, an edge node's dropped after a gap until its rebirth;
-``keep_all``: every message), ``sequence_reordering_timeout`` (ms) and ``block_auto_rebirth`` (only with
-``keep_all``: strict needs the rebirths). A rebirth request is an NCMD on ``spBv1.0/<group>/NCMD/<edge node>`` (the
-MQTT user needs publish rights there); if the server closes the connection right after one twice in a row (Chariot's
-answer to a refused publish), the source sends no more until it restarts and writes every message (``keep_all``).
+``keep_all``: every message; ``strict_passive``: strict next to another host application that asks for the rebirths,
+none sent from here, ``passive_hold_seconds`` the wait for its NBIRTH), ``sequence_reordering_timeout`` (ms) and
+``block_auto_rebirth`` (no automatic requests; with strict a warning: an edge node's data is then dropped after a gap
+until it rebirths by itself). A rebirth request is an NCMD on ``spBv1.0/<group>/NCMD/<edge node>`` (the MQTT user needs
+publish rights there); if the server closes the connection right after one twice in a row (Chariot's answer to a
+refused publish), the source sends no more until it restarts, and a ``strict`` source goes on as
+``on_rebirth_refused`` says: ``keep_all`` (every message, the default), ``strict_passive`` or ``strict``.
 An operator can also ask an edge node for a rebirth (``request_rebirth``: the same NCMD, sent at once; not an automatic
 request, so ``block_auto_rebirth`` doesn't stop it).
 """
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections import Counter
 from typing import Any, Callable
@@ -34,8 +38,8 @@ from sparkplug_connector.protocols.base import ProtocolClient, ProtocolType
 from sparkplug_connector.protocols.mqtt_security import MQTTSecurityManager, create_security_config_from_dict
 from sparkplug_connector.sparkplug.host import V2, V3, is_online_state, state_payload, state_topic
 from sparkplug_connector.sparkplug.raw_row import Outcome, RawRow, Skip, convert
-from sparkplug_connector.sparkplug.sequencer import (DEFAULT_REORDER_TIMEOUT_MS, KEEP_ALL, STRICT, TICK_S, Sequencer,
-                                                     rebirth_payload, rebirth_topic)
+from sparkplug_connector.sparkplug.sequencer import (DEFAULT_PASSIVE_HOLD_S, DEFAULT_REORDER_TIMEOUT_MS, KEEP_ALL, STRICT,
+                                                     STRICT_PASSIVE, TICK_S, Sequencer, rebirth_payload, rebirth_topic)
 
 logger = logging.getLogger(__name__)
 
@@ -95,12 +99,26 @@ class SparkplugClient(ProtocolClient):
         timeout = config.get("sequence_reordering_timeout")
         timeout_ms = DEFAULT_REORDER_TIMEOUT_MS if timeout is None or str(timeout).strip() == "" else int(str(timeout).strip())
         self.sequencer = Sequencer(self.sequence_handling, timeout_ms, self.block_auto_rebirth, self._request_rebirth,
-                                   source_name)
+                                   source_name, passive_hold_seconds=_seconds(config.get("passive_hold_seconds"),
+                                                                              DEFAULT_PASSIVE_HOLD_S))
+        fallback = config.get("on_rebirth_refused")       # a strict source's mode once its NCMDs are refused
+        self.on_rebirth_refused = KEEP_ALL if fallback is None or str(fallback).strip() == "" else str(fallback).strip().lower()
+        if isinstance(fallback, bool) or self.on_rebirth_refused not in (KEEP_ALL, STRICT_PASSIVE, STRICT):
+            raise ValueError(f"on_rebirth_refused must be keep_all, strict_passive or strict, not {fallback!r}")
         if self.block_auto_rebirth and self.sequence_handling == STRICT:
-            raise ValueError("block_auto_rebirth: true needs sequence_handling: keep_all (strict drops an edge node's "
-                             "messages after a gap until its rebirth, which it then never asks for)")
+            logger.warning("[%s] sequence_handling: strict with block_auto_rebirth: true: no rebirth requests, so after "
+                           "a gap an edge node's messages are dropped until it rebirths by itself or another host asks "
+                           "for it. Next to another host application that requests rebirths, strict_passive drops only "
+                           "what that host drops", source_name)
+        if self.sequence_handling == STRICT_PASSIVE:
+            logger.warning("[%s] sequence_handling: strict_passive: this source sends no rebirth requests and relies on "
+                           "another Sparkplug host application asking for them (its rows then match that host's; held "
+                           "messages are written after %g s without an NBIRTH). Use strict once the MQTT user may "
+                           "publish on spBv1.0/+/NCMD/+, and before that other host is retired",
+                           source_name, self.sequencer.hold_s)
         self._ticker: asyncio.Task | None = None      # the reorder timeouts, for the source's life (across reconnects)
         self._closing = False                         # our own disconnect: not a refused NCMD
+        self._refused_at: str | None = None           # when the NCMDs were found refused (UTC, HH:MM:SS)
         self._ncmd_at: float | None = None            # when the last NCMD went out on this connection
         self._refusals = 0                            # connections lost right after an NCMD, in a row
         self.rebirth_refused = False                  # the server refused NCMDs: none sent until the source restarts
@@ -275,12 +293,13 @@ class SparkplugClient(ProtocolClient):
             **{f"skipped_{s.value}": self.counters[f"skipped_{s.value}"] for s in Skip},
             "state_republished": self.counters["state_republished"],
             **self.sequencer.stats(),
-            "sequence_errors": self.counters["sequence_errors"],
+            "sequence_errors": self.counters["sequence_errors"] + self.sequencer.counters["sequence_errors"],
             "block_auto_rebirth": self.block_auto_rebirth,
             "rebirth_requests_sent": self.counters["rebirth_requests_sent"],
             "rebirth_requests_on_request": self.counters["rebirth_requests_on_request"],
             "rebirth_requests_failed": self.counters["rebirth_requests_failed"],
             "rebirth_refused": self.rebirth_refused,
+            "on_rebirth_refused": self.on_rebirth_refused,
             "rebirth_requests_not_sent_refused": self.counters["rebirth_requests_not_sent_refused"],
         }
 
@@ -307,20 +326,23 @@ class SparkplugClient(ProtocolClient):
             return False, f"the NCMD on {topic} wasn't sent (see the log)"
         return True, f"NCMD sent on {topic}"
 
-    def _request_rebirth(self, group_id: str, edge_node_id: str) -> None:
-        """The sequencer asks an edge node for a rebirth: an NCMD (QoS 0, not retained)."""
+    def _request_rebirth(self, group_id: str, edge_node_id: str) -> str | None:
+        """The sequencer asks an edge node for a rebirth: an NCMD (QoS 0, not retained). Returns why none is sent
+        (for the sequencer's log), None when it goes out."""
         topic = rebirth_topic(group_id, edge_node_id)
         if self.rebirth_refused:
             self.counters["rebirth_requests_not_sent_refused"] += 1
-            return
+            return "the MQTT server refused this source's NCMDs" + (
+                f" (the ERROR at {self._refused_at} UTC)" if self._refused_at else "")
         client = self._client
         if client is None or not self.subscribed.is_set():
             self.counters["rebirth_requests_failed"] += 1
             logger.warning("[%s] rebirth request on %s not sent: not connected", self.source_name, topic)
-            return
+            return "not connected"
         task = asyncio.get_running_loop().create_task(self._send_rebirth(client, topic))
         self._state_tasks.add(task)
         task.add_done_callback(self._state_tasks.discard)
+        return None
 
     async def _send_rebirth(self, client: aiomqtt.Client, topic: str) -> bool:
         self._ncmd_at = time.monotonic()
@@ -350,13 +372,32 @@ class SparkplugClient(ProtocolClient):
                            "user %r may not publish on spBv1.0/<group>/NCMD/<edge node>", self.source_name, user)
             return
         self.rebirth_refused = True
-        if self.sequence_handling != KEEP_ALL:
-            self.sequence_handling = KEEP_ALL
-            self._emit(self.sequencer.keep_all_from_now())
-        logger.error("[%s] the MQTT server closed the connection right after a rebirth request (NCMD) %d times in a "
-                     "row: user %r may not publish on spBv1.0/<group>/NCMD/<edge node>. No more rebirth requests from "
-                     "this source until it restarts, and every message gets its row (keep_all): give the user publish "
-                     "rights on spBv1.0/+/NCMD/+", self.source_name, self._refusals, user)
+        self._refused_at = time.strftime("%H:%M:%S", time.gmtime())     # the ERROR below, for the sequencer's lines
+        if self.sequence_handling == STRICT_PASSIVE:      # it needs none of its own: the rows stay strict_passive's
+            logger.error("[%s] the MQTT server closed the connection right after a rebirth request (NCMD) %d times in "
+                         "a row: user %r may not publish on spBv1.0/<group>/NCMD/<edge node>. No more rebirth requests "
+                         "from this source until it restarts (strict_passive sends none of its own)",
+                         self.source_name, self._refusals, user)
+            return
+        refused = (f"[{self.source_name}] the MQTT server closed the connection right after a rebirth request (NCMD) "
+                   f"{self._refusals} times in a row: user {user!r} may not publish on spBv1.0/<group>/NCMD/<edge node>. "
+                   f"No more rebirth requests from this source until it restarts")
+        if self.sequence_handling == STRICT and self.on_rebirth_refused == STRICT_PASSIVE:
+            self.sequence_handling = STRICT_PASSIVE
+            self._emit(self.sequencer.passive_from_now(time.monotonic()))
+            logger.error("%s; on_rebirth_refused: the source is now strict_passive (it relies on another host "
+                         "application asking for rebirths; held messages are written after %g s without an NBIRTH): "
+                         "give the user publish rights on spBv1.0/+/NCMD/+", refused, self.sequencer.hold_s)
+        elif self.sequence_handling == STRICT and self.on_rebirth_refused == STRICT:
+            logger.error("%s; on_rebirth_refused: the source stays strict: after a gap an edge node's messages are "
+                         "dropped until it rebirths by itself or another host asks for it: give the user publish rights "
+                         "on spBv1.0/+/NCMD/+", refused)
+        else:
+            if self.sequence_handling != KEEP_ALL:
+                self.sequence_handling = KEEP_ALL
+                self._emit(self.sequencer.keep_all_from_now())
+            logger.error("%s, and every message gets its row (keep_all): give the user publish rights on "
+                         "spBv1.0/+/NCMD/+", refused)
 
     async def _tick(self) -> None:
         while True:
@@ -365,9 +406,11 @@ class SparkplugClient(ProtocolClient):
             if self._ncmd_at is not None and self._client is not None and now - self._ncmd_at > REFUSED_WITHIN_S:
                 self._ncmd_at, self._refusals = None, 0       # the connection outlived the NCMD: not refused
             try:
-                self.sequencer.tick(now)
+                rows = self.sequencer.tick(now)
             except Exception as e:  # noqa: BLE001 - the timer must go on
                 logger.error("[%s] sequence timeout check failed: %s: %s", self.source_name, type(e).__name__, e)
+                continue
+            self._emit(rows)                                # strict_passive: held rows after the limit
 
     async def disconnect(self) -> None:
         """The MQTT client's disconnect, bounded: on a half-open connection aiomqtt's exit can wait for good,
@@ -397,12 +440,13 @@ class SparkplugClient(ProtocolClient):
         await self.go_offline()
 
     async def close(self) -> None:
-        """The source is gone (after its last stop): the reorder timer ends and held messages are dropped."""
+        """The source is gone (after its last stop): the reorder timer ends and held messages are dropped
+        (strict_passive: written; the bridge still drains its queue after this)."""
         if self._ticker is not None:
             self._ticker.cancel()
             await asyncio.gather(self._ticker, return_exceptions=True)
             self._ticker = None
-        self.sequencer.close()
+        self._emit(self.sequencer.close())
 
 
 def parse_endpoint(endpoint: str) -> tuple[str, int, bool]:
@@ -425,6 +469,20 @@ def parse_endpoint(endpoint: str) -> tuple[str, int, bool]:
 def _valid_id(value: Any) -> bool:
     """A Sparkplug group or edge node id for a topic: a non-empty string without ``/``, ``+`` or ``#``."""
     return isinstance(value, str) and value != "" and not any(c in value for c in "/+#")
+
+
+def _seconds(value: Any, default: float) -> float:
+    """``passive_hold_seconds`` from the configuration (empty: the default): a positive, finite number of seconds (the
+    web page's rule too), else ValueError (YAML's ``.inf`` would hold for good)."""
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        seconds = float(str(value).strip()) if not isinstance(value, bool) else math.nan
+    except ValueError:
+        seconds = math.nan
+    if not seconds > 0 or not math.isfinite(seconds):
+        raise ValueError(f"passive_hold_seconds must be a positive, finite number of seconds, not {value!r}")
+    return seconds
 
 
 def _flag(value: Any) -> bool:

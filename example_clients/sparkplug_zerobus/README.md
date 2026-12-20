@@ -12,18 +12,23 @@ Sparkplug message** to a Delta table through Zerobus Ingest.
 - **A stored procedure call per NBIRTH** (optional), for example to (re)build per-model views.
 - **Strict Sparkplug sequencing** (by default): messages put back in `seq` order, an edge node's messages dropped
   after a gap until its rebirth, rebirth requests (NCMD) to edge nodes it hasn't seen born, as Eclipse Tahu's host
-  library decides them (ported and tested against it); or a row for every message (`sequence_handling: keep_all`).
+  library decides them (ported and tested against it); or a row for every message (`sequence_handling: keep_all`);
+  or, next to another host application that requests the rebirths, strict without requests of its own
+  (`sequence_handling: strict_passive`: the source repository's
+  [README](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/ce71688/README.md#next-to-another-host-application-that-requests-the-rebirths-strict_passive)).
+  A strict source whose rebirth requests the MQTT server refuses goes on as `on_rebirth_refused` says (`keep_all` by
+  default, `strict_passive` or `strict`).
 - **Web UI** (plain HTML, no build step) to stop, start and restart the connector, add, edit, start and stop
   sources and Zerobus, change its settings and upload the MQTT TLS files; each edge node and device online or
   offline and since when, and a rebirth request for an edge node; an optional login or a read-only mode; a health
   endpoint for Docker.
 - **The Eclipse Sparkplug TCK's Host Application tests** pass as primary host, except where the connector does less
   than a full host application on purpose (no metric writes, no STALE marking); details in the connector's
-  [README](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/748cfed/README.md#sparkplug-tck). Not a
+  [README](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/ce71688/README.md#sparkplug-tck). Not a
   certification.
 
 This folder is exported from [nickconnors/sparkplug-zerobus-connector](https://github.com/nickconnors/sparkplug-zerobus-connector)
-(commit [`748cfed`](https://github.com/nickconnors/sparkplug-zerobus-connector/commit/748cfed)). Its tests live
+(commit [`ce71688`](https://github.com/nickconnors/sparkplug-zerobus-connector/commit/ce71688)). Its tests live
 there.
 
 ## What's here
@@ -34,6 +39,7 @@ sparkplug_zerobus/
 │   ├── config/config.yaml        # the configuration: one example source, off
 │   ├── sparkplug/                # Sparkplug B decoding, primary host, NBIRTH calls (README.md: the reference; NOTICE.md)
 │   └── web/static/ui/            # the web UI (HTML, Alpine.js, Pico CSS; no build step)
+├── docs/CONFIGURATION.md         # every setting, its default and what it does
 ├── requirements.txt              # runtime dependencies
 ├── Dockerfile                    # Python only, with a HEALTHCHECK
 ├── .env.example                  # the two secrets, if you keep them in a file (Run it in Docker)
@@ -49,7 +55,7 @@ away. Only the edge can buffer, and it does so for its **primary host**. Choose 
 |---|---|---|
 | Edge setting | MQTT Transmission's Primary Host ID = the connector's `primary_host_id`, store and forward on | nothing to change |
 | Connector down, or Databricks unreachable | the edges buffer and send the backlog (flagged historical) once it is ONLINE again: nothing lost | messages published meanwhile are lost |
-| Start | the edges rebirth when it goes ONLINE | it asks each edge node it finds publishing for a rebirth (NCMD, ~5 s after its first message; the MQTT user needs publish rights on `spBv1.0/+/NCMD/+`), unless `block_auto_rebirth: true` (with `sequence_handling: keep_all`) |
+| Start | the edges rebirth when it goes ONLINE | it asks each edge node it finds publishing for a rebirth (NCMD, ~5 s after its first message; the MQTT user needs publish rights on `spBv1.0/+/NCMD/+`), unless `block_auto_rebirth: true` (with `sequence_handling: keep_all`) or `sequence_handling: strict_passive` |
 | Other hosts | while the connector is OFFLINE, MQTT Transmission **disconnects from the MQTT server for every subscriber**, not only for the connector | no effect on anything else |
 
 MQTT Transmission has **one** primary host per transmitter. If another application is already its primary host,
@@ -81,11 +87,12 @@ GRANT MODIFY, SELECT ON TABLE sparkplug.bronze.raw_messages TO `<application id>
 ```
 
   The names are an example (any catalog, schema and table work). Column comments and sample queries:
-  [UNITY_CATALOG_SCHEMAS.md](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/748cfed/docs/UNITY_CATALOG_SCHEMAS.md);
+  [UNITY_CATALOG_SCHEMAS.md](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/ce71688/docs/UNITY_CATALOG_SCHEMAS.md);
   the grants for the NBIRTH call: [sparkplug_connector/sparkplug/README.md](sparkplug_connector/sparkplug/README.md#databricks-setup).
 - The Zerobus endpoint: `<workspace-id>.zerobus.<region>.cloud.databricks.com`.
 - An MQTT user that may subscribe to `spBv1.0/#`, publish rebirth requests on `spBv1.0/+/NCMD/+` (unless
-  `block_auto_rebirth: true`; Chariot closes the connection on a refused publish) and, as a primary host,
+  `block_auto_rebirth: true` or `sequence_handling: strict_passive`; Chariot closes the connection on a refused
+  publish) and, as a primary host,
   publish its own STATE topic (`spBv1.0/STATE/<primary_host_id>`).
 
 ## Configure it
@@ -108,7 +115,8 @@ password). Optionally any other value can come from the environment too: `'${env
 
 For **MQTT over TLS** use `mqtts://<host>:8883` (an `mqtts://` endpoint on a plain port, e.g. 1883, fails with `UNEXPECTED_EOF_WHILE_READING`); a private CA, client certificates and the other TLS settings go
 under the source's `security:` (commented in the example). Every setting:
-[sparkplug_connector/sparkplug/README.md](sparkplug_connector/sparkplug/README.md#configuration).
+[sparkplug_connector/sparkplug/README.md](sparkplug_connector/sparkplug/README.md#configuration), and each with its
+default and what it does: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## Run it in Docker
 
@@ -174,7 +182,7 @@ docker run -d --name sparkplug-zerobus --restart unless-stopped --stop-timeout 3
   Docker's logging options (e.g. `--log-opt max-size=50m --log-opt max-file=5`).
 - The web UI is on port 8001 (`web_ui.port`). Publish it on 127.0.0.1, or switch the login on
   (`web_ui.authentication`, a Databricks workspace's OAuth; the steps are in the source repository's
-  [README](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/748cfed/README.md#login-off-by-default))
+  [README](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/ce71688/README.md#login-off-by-default))
   before publishing it more widely. With the login off, the page answers only to the names the connector knows
   as its own (IP addresses, `localhost`, the machine's name; in Docker the container's): to open it by another
   name, e.g. the VM's, list that in `web_ui.allowed_hosts` (DNS rebinding protection; `['*']` turns it off).
@@ -214,7 +222,7 @@ the next restart) and **Certificates** (the MQTT TLS files; a source names one b
 file the connector was started with (`--config`), `${env:...}` placeholders kept; a save made on a configuration
 someone else changed meanwhile is refused (reload the page). Secrets come from environment variables only: the page
 sets the variable's name, never a value (a source's Password variable left empty: `SPARKPLUG_MQTT_PASSWORD`). `web_ui.read_only: true` makes the page a status display. Every page and
-setting: the source repository's [README](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/748cfed/README.md#web-ui).
+setting: the source repository's [README](https://github.com/nickconnors/sparkplug-zerobus-connector/blob/ce71688/README.md#web-ui).
 
 ## License
 
